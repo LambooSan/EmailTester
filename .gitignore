@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+config.json
+sent_log.json
+outbox/
+mailbox/
