@@ -147,11 +147,21 @@ def _persist(smtp: SmtpSettings, mail: SpoofedMail) -> None:
 
 @app.get("/")
 def index() -> str:
-    """Главная страница: форма, заполненная текущим профилем."""
+    """Главная страница: форма, заполненная текущим профилем.
+
+    Профиль из config.json может быть записан вручную или предыдущей версией
+    тула, поэтому ``security``/прочие поля проверяются на пригодность: битое
+    значение не должно превращать всю страницу в HTTP 500 — достаточно отката
+    к значениям по умолчанию.
+    """
     config = load_config(CONFIG_PATH)
+    try:
+        smtp = smtp_from_dict(config["smtp"])
+    except MailError:
+        smtp = smtp_from_dict({})
     return render_template(
         "index.html",
-        smtp=smtp_from_dict(config["smtp"]).redacted(),
+        smtp=smtp.redacted(),
         mail=_mail_payload(mail_from_dict(config["mail"])),
         entries=_log_entries(),
         security_options=SmtpSettings.SECURITY_OPTIONS,
@@ -163,7 +173,11 @@ def index() -> str:
 def api_send():
     """Собирает и отправляет письмо; возвращает результат и обновлённый журнал."""
     payload = request.get_json(silent=True) or {}
-    smtp = _read_smtp(payload.get("smtp") or {})
+    try:
+        smtp = _read_smtp(payload.get("smtp") or {})
+    except MailError as exc:
+        # Невалидный ``security`` в форме — ошибка ввода (400), а не падение сервера.
+        return jsonify({"ok": False, "error": str(exc)}), 400
     mail = _read_mail(payload.get("mail") or {})
     dry_run = bool(payload.get("dry_run"))
 
@@ -237,7 +251,10 @@ def api_log_clear():
 def api_config_save():
     """Сохраняет поля формы как профиль, не отправляя письмо."""
     payload = request.get_json(silent=True) or {}
-    smtp = _read_smtp(payload.get("smtp") or {})
+    try:
+        smtp = _read_smtp(payload.get("smtp") or {})
+    except MailError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
     mail = _read_mail(payload.get("mail") or {})
     with _lock:
         _persist(smtp, mail)

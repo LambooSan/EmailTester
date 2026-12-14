@@ -240,7 +240,16 @@ def build_message(mail: SpoofedMail) -> tuple[EmailMessage, str, list[str]]:
         key = (name or "").strip().title()
         value = (value or "").strip()
         if key and value:
-            message[key] = _sanitize_header(value)
+            value = _sanitize_header(value)
+            # From/To/Subject/Sender/Reply-To/Cc/Date/Message-ID уже стоят в письме,
+            # а EmailMessage держит не более одного экземпляра каждого из них:
+            # ``message[key] = ...`` на таком имени бросает ValueError (и ронял
+            # /api/send и CLI в трейсбек вместо ошибки ввода). Угадываем по
+            # наличию заголовка: есть — replace_header, нет — обычная установка.
+            if key in message:
+                message.replace_header(key, value)
+            else:
+                message[key] = value
 
     if mail.html:
         message.set_content(mail.body, subtype="html")
@@ -571,7 +580,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ошибка: {exc}")
         return 2
 
-    config = load_config(args.config)
     if args.save_config:
         merged = config_from_parts(
             {"host": smtp.host, "port": smtp.port, "username": smtp.username,
@@ -590,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if result.ok:
-        state = "OK" if not args.dry_run else "DRY-RUN OK"
+        state = "DRY-RUN OK" if args.dry_run else "OK"
     else:
         state = "FAIL"
     print(f"[{state}] envelope MAIL FROM: <{result.envelope_from}>")

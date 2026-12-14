@@ -78,13 +78,16 @@ function renderResult(data) {
   const tbody = document.querySelector("#res-headers tbody");
   tbody.textContent = "";
   const headers = data.headers || {};
-  const names = Object.keys(headers);
-  if (!names.length) {
+  // Имя «headerNames», а не «names»: в этой же функции выше уже объявлен
+  // ``const names`` для вложений, а два ``const`` с одним именем на уровне
+  // функции — SyntaxError, из-за которой не парсится весь файл и умирает UI.
+  const headerNames = Object.keys(headers);
+  if (!headerNames.length) {
     const tr = document.createElement("tr");
     tr.appendChild(document.createTextNode("—"));
     tbody.appendChild(tr);
   } else {
-    for (const name of names) {
+    for (const name of headerNames) {
       const tr = document.createElement("tr");
       const key = document.createElement("td");
       key.textContent = name;

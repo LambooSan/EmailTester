@@ -102,6 +102,44 @@ class BuildMessageTests(unittest.TestCase):
         self.assertEqual(recipients, ["a@b.co", "c@d.co", "e@f.co"])
         self.assertEqual(message["Cc"], "c@d.co, e@f.co")
 
+    def test_extra_headers_overriding_form_headers_do_not_crash(self):
+        """Регрессия: ``extra_headers`` с именем Form-заголовка ронял сборку.
+
+        ``EmailMessage`` держит не больше одного экземпляра From/To/Subject/Cc/…
+        и на ``message[name] = value`` для уже существующего заголовка бросает
+        ValueError — раньше это был трейсбек вместо письма или ошибки ввода.
+        """
+        message, raw, _recipients = build_message(
+            sample_mail(
+                cc="cc@corp.example.com",
+                sender_address="sender@corp.example.com",
+                reply_to="ops@corp.example.com",
+                extra_headers={
+                    "From": "hacker@evil.test",
+                    "Subject": "Overridden",
+                    "Cc": "cc2@corp.example.com",
+                    "Sender": "sender2@corp.example.com",
+                    "Reply-To": "ops2@corp.example.com",
+                },
+            )
+        )
+        self.assertEqual(message["From"], "hacker@evil.test")
+        self.assertEqual(message["Subject"], "Overridden")
+        self.assertEqual(message["Cc"], "cc2@corp.example.com")
+        # Каждый заголовок встречается ровно один раз — дублей в raw нет.
+        for name in ("From", "To", "Subject", "Cc", "Sender", "Reply-To"):
+            lines = [line for line in raw.splitlines() if line.startswith(name + ":")]
+            self.assertEqual(len(lines), 1, f"{name} продублирован: {lines}")
+
+    def test_extra_headers_add_absent_singleton_without_crash(self):
+        """Заголовка ещё нет в письме — он добавляется, а не падает с KeyError."""
+        message, raw, _recipients = build_message(
+            sample_mail(extra_headers={"Bcc": "hidden@corp.example.com", "Keywords": "urgent"})
+        )
+        self.assertEqual(message["Bcc"], "hidden@corp.example.com")
+        self.assertEqual(message["Keywords"], "urgent")
+        self.assertIn("Bcc: hidden@corp.example.com", raw)
+
 
 class AttachmentBuildTests(unittest.TestCase):
     """Сборка письма с вложением и без — до отправки, на уровне MIME."""
@@ -687,6 +725,25 @@ class FlaskApiTests(unittest.TestCase):
         body = self.client.get("/").get_data(as_text=True)
         self.assertNotIn("secret", body)
         self.assertIn("••••••••", body)
+
+    def test_bad_security_in_form_is_400_not_500(self):
+        """Регрессия: невалидный ``security`` из формы давал HTTP 500 с трейсбеком."""
+        mail = {"from_address": "a@b.co", "to": "c@d.co"}
+        for endpoint in ("/api/send", "/api/config"):
+            resp = self.client.post(endpoint, json={"smtp": {"security": "weird"}, "mail": mail})
+            self.assertEqual(resp.status_code, 400, msg=endpoint)
+            self.assertIn("security", resp.get_json()["error"])
+
+    def test_broken_security_in_config_does_not_break_index(self):
+        """Регрессия: битый ``security`` в config.json ронял главную страницу."""
+        app_module.CONFIG_PATH.write_text(
+            json.dumps({"smtp": {"security": "weird", "host": "h"},
+                        "mail": {"from_address": "z@z.test", "to": "y@y.test"}}),
+            encoding="utf-8",
+        )
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("z@z.test", resp.get_data(as_text=True))
 
 
 class CliTests(unittest.TestCase):

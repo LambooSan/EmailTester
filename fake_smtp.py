@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import re
 import socketserver
-import threading
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -154,8 +153,7 @@ def _extract_address(argument: str) -> str:
     match = re.search(r"<([^>]+)>", argument)
     if match:
         return match.group(1).strip()
-    tail = argument.partition(":")[2].strip()
-    return tail
+    return argument.partition(":")[2].strip()
 
 
 class ThreadingTCPServer(socketserver.ThreadingTCPServer):
