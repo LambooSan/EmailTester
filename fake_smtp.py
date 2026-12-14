@@ -12,9 +12,16 @@ from __future__ import annotations
 import argparse
 import re
 import socketserver
+import threading
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
+
+#: Каталог проекта: outbox/ и mailbox/ лежат рядом с модулем по умолчанию.
+BASE_DIR = Path(__file__).resolve().parent
+
+#: Порт заглушки по умолчанию (совпадает с ``--port`` в ``main``).
+DEFAULT_PORT = 1025
 
 #: Разрешённые SMTP-команды и то, что заглушка отвечает на каждую.
 GREETING = "220 fake-smtp ESMTP EmailTester"
@@ -163,21 +170,53 @@ class ThreadingTCPServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+def start_server(host: str = "127.0.0.1",
+                 port: int = DEFAULT_PORT,
+                 outbox: Path | None = None,
+                 mailbox: Path | None = None,
+                 daemon: bool = True) -> tuple[ThreadingTCPServer, threading.Thread | None]:
+    """Поднимает заглушку и возвращает ``(сервер, поток)``.
+
+    В отличие от ``main`` не блокируется: ``serve_forever`` уходит в поток, поэтому
+    заглушку можно поднять изнутри ``app.py`` и сразу отдать управление UI. При
+    ``daemon=True`` поток не держит процесс на себе — иначе Ctrl+C в ``app.py``
+    не сработал бы, пока работает заглушка.
+
+    Порт занят (например, ``fake_smtp.py`` уже запущен отдельно) — ``OSError``:
+    вызывающий решает, падать ему или считать чужой сервер достаточным.
+    """
+    SmtpHandler.outbox = outbox or BASE_DIR / "outbox"
+    SmtpHandler.mailbox = mailbox if mailbox is not None else BASE_DIR / "mailbox"
+
+    server = ThreadingTCPServer((host, port), SmtpHandler)
+    thread: threading.Thread | None = None
+    if daemon:
+        thread = threading.Thread(
+            target=server.serve_forever,
+            name="fake-smtp",
+            daemon=True,
+        )
+        thread.start()
+    return server, thread
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fake-smtp", description="Локальный SMTP-заглушка.")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=1025)
-    parser.add_argument("--outbox", type=Path, default=Path(__file__).resolve().parent / "outbox")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--outbox", type=Path, default=BASE_DIR / "outbox")
     parser.add_argument("--mailbox", type=Path, default=None,
                         help="Куда класть копии по ящикам получателей (по умолчанию mailbox/)")
     parser.add_argument("--no-mailbox", action="store_true", help="Не доставлять по ящикам")
     args = parser.parse_args(argv)
 
+    if args.no_mailbox:
+        SmtpHandler.mailbox = None
+    else:
+        SmtpHandler.mailbox = args.mailbox or BASE_DIR / "mailbox"
     SmtpHandler.outbox = args.outbox
-    SmtpHandler.mailbox = None if args.no_mailbox else (
-        args.mailbox or Path(__file__).resolve().parent / "mailbox"
-    )
 
+    # Ветки ``serve_forever`` здесь нет: CLI должен стоять до Ctrl+C.
     server = ThreadingTCPServer((args.host, args.port), SmtpHandler)
     boxes = SmtpHandler.mailbox or "(выкл)"
     print(f"fake-smtp: smtp://{args.host}:{args.port}  outbox={args.outbox}  mailbox={boxes}")

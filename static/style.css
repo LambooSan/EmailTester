@@ -109,6 +109,11 @@ input:focus, select:focus, textarea:focus {
   color: var(--muted);
 }
 
+/* Состояние локального SMTP — над формой, поэтому отступ сверху меньше. */
+.smtp-state { margin: 0 0 10px; }
+.smtp-state.ok { color: var(--ok); }
+.smtp-state.fail { color: var(--fail); }
+
 .row {
   display: flex;
   flex-wrap: wrap;

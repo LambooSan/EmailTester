@@ -213,10 +213,45 @@ async function runClearLog() {
   }
 }
 
+/** Состояние локальной SMTP-заглушки. */
+async function refreshSmtpState() {
+  const el = document.getElementById("smtp-state");
+  let data;
+  try {
+    data = await fetch("/api/smtp").then((resp) => resp.json());
+  } catch (err) {
+    el.textContent = `Локальный SMTP: не удалось спросить сервер (${err.message}).`;
+    el.className = "hint smtp-state fail";
+    return;
+  }
+  if (data.ok) {
+    el.textContent =
+      `Локальный SMTP запущен: ${data.host}:${data.port}. ` +
+      `Письма складываются в outbox/ и mailbox/.`;
+    el.className = "hint smtp-state ok";
+    // Host/Port подставляем только если они ещё дефолтные, чтобы не затирать
+    // профиль, который пользователь уже настроил под внешнее реле.
+    const host = document.getElementById("host");
+    const port = document.getElementById("port");
+    if (host.value === "localhost" || host.value === "127.0.0.1") {
+      host.value = data.host;
+    }
+    if (port.value === "" || port.value === "25") {
+      port.value = data.port;
+    }
+  } else {
+    el.textContent =
+      `Локальный SMTP не поднят: порт ${data.port} занят другим сервером. ` +
+      `Отправка пойдёт туда, куда укажут Host и Port.`;
+    el.className = "hint smtp-state fail";
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-preview").addEventListener("click", runPreview);
   document.getElementById("btn-dryrun").addEventListener("click", () => runSend(true));
   document.getElementById("btn-send").addEventListener("click", () => runSend(false));
   document.getElementById("btn-save").addEventListener("click", runSave);
   document.getElementById("btn-clear").addEventListener("click", runClearLog);
+  refreshSmtpState();
 });

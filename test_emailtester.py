@@ -746,6 +746,137 @@ class FlaskApiTests(unittest.TestCase):
         self.assertIn("z@z.test", resp.get_data(as_text=True))
 
 
+class FakeSmtpBackendTests(unittest.TestCase):
+    """``start_server`` — заглушка, поднятая из чужого процесса без своего main."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self._outbox = fake_smtp.SmtpHandler.outbox
+        self._mailbox = fake_smtp.SmtpHandler.mailbox
+
+    def tearDown(self):
+        fake_smtp.SmtpHandler.outbox = self._outbox
+        fake_smtp.SmtpHandler.mailbox = self._mailbox
+        self.tmp.cleanup()
+
+    def test_start_server_does_not_block(self):
+        """``start_server`` обязан вернуться сразу — иначе ``app.py`` встанет."""
+        outbox, mailbox = self.root / "outbox", self.root / "mailbox"
+        server, thread = fake_smtp.start_server(port=0, outbox=outbox, mailbox=mailbox)
+        self.addCleanup(server.server_close)
+        self.assertIsNotNone(thread, "ожидали поток с serve_forever")
+        self.assertTrue(thread.daemon, "поток должен быть daemon, иначе Ctrl+C не сработает")
+        self.assertTrue(thread.is_alive())
+        self.assertGreater(server.server_address[1], 0, "порт 0 должен выдать свободный")
+
+    def test_start_server_actually_serves(self):
+        """Поднятая заглушка принимает письмо — то есть живая, не только поток."""
+        outbox, mailbox = self.root / "outbox", self.root / "mailbox"
+        server, _thread = fake_smtp.start_server(port=0, outbox=outbox, mailbox=mailbox)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+
+        result = send_message(sample_mail(to="victim@example.com"),
+                              SmtpSettings(host="127.0.0.1", port=port, timeout=5.0))
+        self.assertTrue(result.ok, msg=result.error)
+        self.assertEqual(len(list(mailbox.glob("victim@example.com/*.eml"))), 1)
+        self.assertEqual(len(list(outbox.glob("*.eml"))), 1)
+
+    def test_busy_port_raises_oserror(self):
+        """Занятый порт — ``OSError``, чтобы вызывающий решил: падать или терпеть."""
+        outbox, mailbox = self.root / "outbox", self.root / "mailbox"
+        server, _thread = fake_smtp.start_server(port=0, outbox=outbox, mailbox=mailbox)
+        self.addCleanup(server.server_close)
+        with self.assertRaises(OSError):
+            fake_smtp.start_server(port=server.server_address[1], outbox=outbox, mailbox=mailbox)
+
+    def test_outbox_and_mailbox_default_to_project_dir(self):
+        """Без аргументов пути берутся из каталога проекта, а не из cwd."""
+        outbox, mailbox = self.root / "o", self.root / "m"
+        server, _thread = fake_smtp.start_server(port=0, outbox=outbox, mailbox=mailbox)
+        self.addCleanup(server.server_close)
+        self.assertEqual(fake_smtp.SmtpHandler.outbox, outbox)
+        self.assertEqual(fake_smtp.SmtpHandler.mailbox, mailbox)
+        self.assertEqual(fake_smtp.BASE_DIR, Path(__file__).resolve().parent)
+
+
+class SmtpStatusApiTests(unittest.TestCase):
+    """``/api/smtp``: ленивый старт заглушки и сохранение заданного порта."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._config = app_module.CONFIG_PATH
+        self._log = app_module.LOG_PATH
+        self._backend = app_module._smtp_backend
+        self._port = app_module._smtp_port
+        app_module.CONFIG_PATH = Path(self.tmp.name) / "config.json"
+        app_module.LOG_PATH = Path(self.tmp.name) / "sent_log.json"
+        app_module._smtp_backend = None
+        self.client = app_module.app.test_client()
+
+    def tearDown(self):
+        app_module._stop_smtp_backend()
+        app_module._smtp_backend = self._backend
+        app_module._smtp_port = self._port
+        app_module.CONFIG_PATH = self._config
+        app_module.LOG_PATH = self._log
+        self.tmp.cleanup()
+
+    def test_status_starts_backend_and_reports_its_port(self):
+        """Ленивый старт: запрос поднимает заглушку и сообщает её порт."""
+        data = self.client.get("/api/smtp").get_json()
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["started"])
+        self.assertGreater(data["port"], 0)
+        self.assertIn("outbox", data)
+        self.assertIn("mailbox", data)
+
+    def test_status_keeps_requested_port(self):
+        """Регрессия: ``--smtp-port`` терялся, и эндпоинт лез на DEFAULT_PORT.
+
+        Порт задают до первого запроса (в ``main``), поэтому проверяем именно
+        связку «задали порт → спросили статус → получили тот же порт».
+        """
+        outbox = Path(self.tmp.name) / "o"
+        mailbox = Path(self.tmp.name) / "m"
+        server, _thread = fake_smtp.start_server(port=0, outbox=outbox, mailbox=mailbox)
+        self.addCleanup(server.server_close)
+        requested = server.server_address[1]
+        app_module._smtp_port = requested
+        app_module._smtp_backend = (server, requested)
+
+        data = self.client.get("/api/smtp").get_json()
+        self.assertEqual(data["port"], requested)
+        self.assertNotEqual(data["port"], fake_smtp.DEFAULT_PORT,
+                            "порт не должен схлопнуться в DEFAULT_PORT")
+        self.assertTrue(data["ok"])
+
+    def test_status_is_idempotent(self):
+        """Повторный запрос не поднимает вторую заглушку на другом порту."""
+        first = self.client.get("/api/smtp").get_json()
+        second = self.client.get("/api/smtp").get_json()
+        self.assertEqual(first["port"], second["port"])
+        self.assertTrue(second["ok"])
+
+    def test_occupied_port_reports_not_running(self):
+        """Порт занят чужим сервером — не ошибка, а ``ok: false``."""
+        outbox, mailbox = Path(self.tmp.name) / "o", Path(self.tmp.name) / "m"
+        server, _thread = fake_smtp.start_server(port=0, outbox=outbox, mailbox=mailbox)
+        self.addCleanup(server.server_close)
+        app_module._smtp_port = server.server_address[1]
+
+        data = self.client.get("/api/smtp").get_json()
+        self.assertFalse(data["ok"])
+        self.assertFalse(data["started"])
+        self.assertEqual(data["port"], server.server_address[1])
+
+    def test_index_contains_smtp_state_placeholder(self):
+        """В шаблоне есть место под индикатор — иначе JS упадёт на null."""
+        body = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="smtp-state"', body)
+
+
 class CliTests(unittest.TestCase):
     def test_dry_run_exit_code_zero(self):
         code = spoofmail.main([

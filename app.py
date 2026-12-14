@@ -21,6 +21,7 @@ from typing import Any
 
 from flask import Flask, jsonify, render_template, request
 
+import fake_smtp
 import spoofmail
 from spoofmail import (
     MailError,
@@ -49,6 +50,48 @@ app = Flask(__name__)
 
 #: Журнал и config.json читаются и пишутся из HTTP-потока — держим один замок.
 _lock = threading.Lock()
+
+#: Состояние локальной SMTP-заглушки, поднятой вместе с тулом: ``(сервер, порт)``
+#: либо ``None``, если заглушка не поднималась или порт был занят.
+_smtp_backend: tuple[fake_smtp.ThreadingTCPServer, int] | None = None
+
+#: Порт, который просили для заглушки (``--smtp-port``). Живёт отдельно от
+#: ``_smtp_backend``: если порт занят чужим сервером, backend пуст, но порт
+#: знать надо — иначе /api/smtp лез бы на ``DEFAULT_PORT`` и поднимал дубль.
+_smtp_port: int = fake_smtp.DEFAULT_PORT
+
+
+def smtp_backend() -> tuple[fake_smtp.ThreadingTCPServer, int] | None:
+    """Копия состояния заглушки — читается из HTTP-потока."""
+    return _smtp_backend
+
+
+def _start_smtp_backend(port: int) -> bool:
+    """Поднимает ``fake_smtp`` рядом с UI; ``True`` — если слушает наш сервер.
+
+    Порт может быть занят отдельным ``fake_smtp.py``: это не ошибка, а рабочая
+    ситуация (заглушка уже есть — просто не наша). Тогда возвращаем ``False`` и
+    оставляем ``_smtp_backend`` пустым, чтобы UI не показывал «наш» порт.
+    """
+    global _smtp_backend, _smtp_port
+    _smtp_port = port
+    try:
+        server, _thread = fake_smtp.start_server(port=port)
+    except OSError as exc:
+        print(f"fake-smtp: порт {port} занят ({exc}) — использую внешний сервер")
+        return False
+    _smtp_backend = (server, port)
+    return True
+
+
+def _stop_smtp_backend() -> None:
+    """Гасит заглушку при выходе — иначе её поток переживёт ``app.run``."""
+    global _smtp_backend
+    if _smtp_backend:
+        server, _port = _smtp_backend
+        server.shutdown()
+        server.server_close()
+        _smtp_backend = None
 
 
 def _log_entries() -> list[dict[str, Any]]:
@@ -169,6 +212,31 @@ def index() -> str:
     )
 
 
+@app.get("/api/smtp")
+def api_smtp_status():
+    """Состояние локальной SMTP-заглушки; при отсутствии — поднимает её.
+
+    Ленивый старт осознанный: UI обращается сюда при загрузке страницы, поэтому
+    заглушка появляется сама, без второго терминала. Порт берём тот, который
+    задали при запуске (``_smtp_port``), а не ``DEFAULT_PORT``: иначе ``--smtp-port``
+    терялся бы уже на первом же запросе из браузера.
+
+    Если порт занят внешним ``fake_smtp.py``, отдаём ``ok: false`` — отправлять
+    всё равно будет куда надо, просто гасить при выходе не будем.
+    """
+    backend = smtp_backend()
+    port = _smtp_port
+    started = backend is not None or _start_smtp_backend(port)
+    return jsonify({
+        "ok": smtp_backend() is not None,
+        "started": started,
+        "port": port,
+        "host": "127.0.0.1",
+        "outbox": str(fake_smtp.BASE_DIR / "outbox"),
+        "mailbox": str(fake_smtp.BASE_DIR / "mailbox"),
+    })
+
+
 @app.post("/api/send")
 def api_send():
     """Собирает и отправляет письмо; возвращает результат и обновлённый журнал."""
@@ -262,7 +330,7 @@ def api_config_save():
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Запускает сервер и (по умолчанию) открывает браузер."""
+    """Запускает сервер, локальный SMTP и (по умолчанию) открывает браузер."""
     parser = argparse.ArgumentParser(
         prog="emailtester",
         description="Локальная тула для тестирования подмены отправителя в email.",
@@ -271,14 +339,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765, help="Порт")
     parser.add_argument("--no-browser", action="store_true", help="Не открывать браузер")
     parser.add_argument("--debug", action="store_true", help="Flask debug-режим")
+    parser.add_argument("--smtp-port", type=int, default=fake_smtp.DEFAULT_PORT,
+                        help=f"Порт локальной SMTP-заглушки (по умолчанию {fake_smtp.DEFAULT_PORT})")
+    parser.add_argument("--no-smtp", action="store_true",
+                        help="Не поднимать SMTP-заглушку (для реального релея)")
     args = parser.parse_args(argv)
+
+    smtp_note = ""
+    if not args.no_smtp:
+        # Поднимаем сразу, а не по первому запросу из браузера: отправка может
+        # прийти до загрузки страницы (curl, smoke-проверка).
+        if _start_smtp_backend(args.smtp_port):
+            smtp_note = (
+                f"  fake-smtp: smtp://127.0.0.1:{args.smtp_port}"
+                f"  outbox={BASE_DIR / 'outbox'}"
+            )
+        else:
+            smtp_note = f"  fake-smtp: порт {args.smtp_port} занят — использую внешний"
 
     url = f"http://{args.host}:{args.port}/"
     print(f"EmailTester: {url}  (Ctrl+C — выйти)")
+    if smtp_note:
+        print(smtp_note)
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
-    app.run(host=args.host, port=args.port, debug=args.debug, threaded=True)
+    try:
+        app.run(host=args.host, port=args.port, debug=args.debug, threaded=True)
+    finally:
+        # Гасим заглушку здесь же, иначе её поток переживёт ``app.run`` и Ctrl+C
+        # в вызывающей оболочке не сработает.
+        _stop_smtp_backend()
     return 0
 
 
